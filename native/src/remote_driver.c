@@ -436,6 +436,11 @@ u32 remote_driver_take_joycon(RemoteSample* out, u32 max, s32* plug) {
             motion_pointer_calibrate();
             fake_remote_dots_for(0, 0, s->dots);
         }
+        /* The game's accelerometer y runs from the tip to the base (tip down reads +1 g: Wii Sports' Golf only
+           addresses the ball so), while joycon.c works with +y towards the tip, a mirror image of the remote's
+           own axes. Turned round here, for the game only: the pointer above keeps the values it was tuned on. */
+        u32 flipped = 1024u - s->accel[1];
+        s->accel[1] = (u16)(flipped > 1023u ? 1023u : flipped);
     }
     return n;
 }

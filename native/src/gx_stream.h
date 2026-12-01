@@ -84,6 +84,7 @@ void gx_stream_write_report(void);
 /* gx_adapter.c: passes the stream to aurora when a window is open. */
 int gx_adapter_active(void);
 void gx_adapter_stop(void);
+void gx_adapter_copy_called(u32 dest); /* CPU thread: the game called GXCopyTex(dest, ...); stamps dest */
 void gx_adapter_write_report(void);
 int gx_adapter_start(int argc, char** argv, int quiet, const char* capture, u32 every);
 void gx_adapter_copy_log(u32 from, u32 until);

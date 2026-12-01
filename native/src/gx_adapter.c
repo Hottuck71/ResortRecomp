@@ -1,6 +1,7 @@
 /* Feeds the decoded command stream to aurora. Most packets pass straight through. What changes is
    anything aurora holds as a host pointer: vertex arrays, textures, palettes, and EFB copies. */
 #include <direct.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,6 +9,7 @@
 #include "fake_remote.h"
 #include "gx_stream.h"
 #include "gx_thread.h"
+#include "mods.h"
 
 #define EFB_WIDTH 640u
 #define EFB_HEIGHT 528u
@@ -153,21 +155,65 @@ static void group_flush(void) {
     group.count = 0;
 }
 
+/* The stamp is written on the CPU thread, when the game calls GXCopyTex (gx_adapter_copy_called), in order with
+   the game's own writes to memory. The graphics thread runs up to a field behind: when it wrote the stamp itself,
+   a stamp could land on data the game had already put there after the copy (the old copy then stayed, a Mii's
+   face from before), or be missing where the game hadn't yet got round to reusing the memory. Being written at
+   a different moment on each PC, it also made online games' memory checks disagree. The graphics thread takes
+   each copy's stamp from this queue, in the order the copies were asked for. */
+#define CPU_STAMPS 1024u
+#define GX_STAMP 0x80000000u /* stamps the graphics thread makes itself: a copy not made through GXCopyTex */
+static struct { u32 target, stamp; } cpu_stamps[CPU_STAMPS];
+static _Atomic u32 cpu_stamp_head, cpu_stamp_tail; /* taken by the graphics thread, added by the CPU thread */
+static _Atomic u32 cpu_stamp_last;                 /* the newest stamp the CPU thread wrote */
+static u64 copies_stamped_by_cpu, copies_stamped_here;
+
+void gx_adapter_copy_called(u32 dest) {
+    u32 target = dest & 0x3FFFFFE0u;
+    u8* memory = plain_memory(target, 8);
+    if (!memory) return;
+    u32 tail = atomic_load_explicit(&cpu_stamp_tail, memory_order_relaxed);
+    if (tail - atomic_load_explicit(&cpu_stamp_head, memory_order_acquire) >= CPU_STAMPS) return; /* full: the graphics thread stamps it */
+    u32 stamp = (atomic_load_explicit(&cpu_stamp_last, memory_order_relaxed) + 1u) & ~GX_STAMP;
+    if (!stamp) stamp = 1;
+    store_be(memory, STAMP_MAGIC, 4);
+    store_be(memory + 4, stamp, 4);
+    cpu_stamps[tail % CPU_STAMPS].target = target;
+    cpu_stamps[tail % CPU_STAMPS].stamp = stamp;
+    atomic_store_explicit(&cpu_stamp_last, stamp, memory_order_release);
+    atomic_store_explicit(&cpu_stamp_tail, tail + 1u, memory_order_release);
+}
+
 static void stamp_copy(u32 target) {
     u8* memory = plain_memory(target, 8);
     u32 slot = copy_slot(target);
     if (!memory) return;
     copies[slot].target = target;
-    copies[slot].stamp = ++next_stamp;
+    u32 head = atomic_load_explicit(&cpu_stamp_head, memory_order_relaxed);
+    if (head != atomic_load_explicit(&cpu_stamp_tail, memory_order_acquire) && cpu_stamps[head % CPU_STAMPS].target == target) {
+        copies[slot].stamp = cpu_stamps[head % CPU_STAMPS].stamp; /* already in memory, put there by the CPU thread */
+        atomic_store_explicit(&cpu_stamp_head, head + 1u, memory_order_release);
+        copies_stamped_by_cpu++;
+        return;
+    }
+    copies[slot].stamp = ++next_stamp | GX_STAMP;
     store_be(memory, STAMP_MAGIC, 4);
-    store_be(memory + 4, next_stamp, 4);
+    store_be(memory + 4, copies[slot].stamp, 4);
+    copies_stamped_here++;
 }
 
 static void check_copy(u32 target, void* host) {
     u32 slot = copy_slot(target);
     const u8* memory = host;
     if (copies[slot].target != target) return;
-    if (load_be(memory, 4) == STAMP_MAGIC && load_be(memory + 4, 4) == copies[slot].stamp) return;
+    if (load_be(memory, 4) == STAMP_MAGIC) {
+        u32 found = (u32)load_be(memory + 4, 4), want = copies[slot].stamp;
+        if (found == want) return;
+        /* A newer copy to the same place, asked for but not reached yet: until then this one is still what's there. */
+        if (!(found & GX_STAMP) && !(want & GX_STAMP) && (s32)(found - want) > 0 &&
+            (s32)(atomic_load_explicit(&cpu_stamp_last, memory_order_acquire) - found) >= 0)
+            return;
+    }
     glue_destroy_copy(host);
     copies_evicted++;
     RingRecord* evicted = ring_record(RING_EVICT);
@@ -414,6 +460,28 @@ static void scan_attribute(const GxState* s, const GxDraw* d, u32 kind, u32 offs
     need_array(s, array, highest * stride + element);
 }
 
+/* What a texture's bytes add up to, as the version aurora keys its copy on. The frame number alone made aurora read
+   a texture's memory again only once a frame: when the game drew from a buffer, put another texture in it and drew
+   again in the same frame (as the Mii library does, building faces part by part), the second draw used the first
+   texture. Default eyes and eyebrows came out as noise. Four words side by side keep it quick; a texture is
+   seldom more than a few KB. */
+static u32 texture_version(const u8* p, u32 size) {
+    u64 h0 = 0x9E3779B97F4A7C15ull ^ size, h1 = h0 + 1, h2 = h0 + 2, h3 = h0 + 3;
+    u32 i = 0;
+    for (; i + 32 <= size; i += 32) {
+        u64 w[4];
+        memcpy(w, p + i, 32);
+        h0 = (h0 ^ w[0]) * 0x100000001B3ull;
+        h1 = (h1 ^ w[1]) * 0x100000001B3ull;
+        h2 = (h2 ^ w[2]) * 0x100000001B3ull;
+        h3 = (h3 ^ w[3]) * 0x100000001B3ull;
+    }
+    for (; i < size; i++) h0 = (h0 ^ p[i]) * 0x100000001B3ull;
+    u64 h = h0 ^ (h1 * 3) ^ (h2 * 5) ^ (h3 * 7);
+    u32 v = (u32)(h ^ (h >> 32));
+    return v ? v : 1;
+}
+
 static void bind_textures(const GxState* s) {
     for (u32 map = 0; map < MAPS && texture_dirty; map++) {
         if (!(texture_dirty & (1u << map))) continue;
@@ -437,8 +505,32 @@ static void bind_textures(const GxState* s) {
             if (palette) glue_load_tlut(slot % TLUT_SLOTS, palette, t.tlut_format, tlut_loads[slot & 0x3FFu].entries);
         }
         u32 mode1 = s->bp[(map < 4 ? 0x84u : 0xA4u) + (map & 3u)];
-        /* The frame number makes aurora look at the data again, in case it changed in place. */
-        glue_load_texture(map, host, t.width, t.height, t.format, slot % TLUT_SLOTS, ((mode1 >> 8) & 0xFFu) != 0, frames);
+        /* An EFB copy lives on the GPU, not in memory (only its stamp is there): its version stays the frame. */
+        u32 at = copy_slot(t.address);
+        int copied = copies[at].target == t.address;
+        if (!copied && (mods_have_textures() || mods_dumping())) { /* a texture pack's picture, by Dolphin's name */
+            u32 mode0 = s->bp[(map < 4 ? 0x80u : 0xA0u) + (map & 3u)], size = gx_texture_size(&t);
+            int mipmaps = ((mode0 >> 5) & 3u) != 0;
+            u32 palette_bytes = t.format == GX_TF_C4 ? 32u : t.format == GX_TF_C8 ? 512u : t.format == GX_TF_C14X2 ? 32768u : 0u;
+            const u8* tlut = palette_bytes ? gx_tlut_memory() + t.tlut_offset : NULL;
+            if (palette_bytes && t.tlut_offset + palette_bytes > (0x400u << 9)) tlut = NULL, palette_bytes = 0;
+            if (mods_dumping() && t.width <= 1024 && t.height <= 1024) {
+                u8* rgba = malloc((size_t)t.width * t.height * 4);
+                if (rgba && gx_texture_decode(&t, gx_tlut_memory(), rgba))
+                    mods_dump(host, size, tlut, palette_bytes, t.width, t.height, t.format, mipmaps, rgba);
+                free(rgba);
+            }
+            u32 rw, rh, id;
+            const void* pic = mods_have_textures()
+                                  ? mods_texture(host, size, tlut, palette_bytes, t.width, t.height, t.format, mipmaps, &rw, &rh, &id)
+                                  : NULL;
+            if (pic) {
+                glue_load_texture(map, pic, rw, rh, GX_TF_RGBA8, slot % TLUT_SLOTS, 0, id);
+                continue;
+            }
+        }
+        u32 version = copied ? frames : texture_version(host, gx_texture_size(&t));
+        glue_load_texture(map, host, t.width, t.height, t.format, slot % TLUT_SLOTS, ((mode1 >> 8) & 0xFFu) != 0, version);
     }
 }
 
@@ -530,6 +622,8 @@ void gx_adapter_write_report(void) {
     fprintf(report, "copies evicted %llu unknown formats %u unknown logic ops %u shots %llu\n",
             (unsigned long long)copies_evicted, unknown_copy_formats, unknown_logic_ops,
             (unsigned long long)shots_saved);
+    fprintf(report, "copies stamped from GXCopyTex %llu, by the graphics thread %llu\n",
+            (unsigned long long)copies_stamped_by_cpu, (unsigned long long)copies_stamped_here);
 }
 
 /* Called after a display copy. Returns 0 if the window has been closed. */

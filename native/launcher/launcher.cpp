@@ -42,6 +42,7 @@
 #include "remote_tab.h"
 #include "joycon_tab.h"
 #include "room_code.h"
+#include "wii_save.h"
 
 namespace fs = std::filesystem;
 
@@ -367,9 +368,17 @@ std::string game_problem() {
     return problem;
 }
 
-// ---- Save data: Miis and the game's records, to and from a zip ----
+// ---- Save data: Miis and the game's records, to and from a zip, and from a Wii's or Dolphin's saves ----
+
+void hint(const char* text); // grey help text, below
 
 const char* const kSaveParts[] = {"shared2/menu/FaceLib/RFL_DB.dat", "title/00010000/525a5445/data"};
+// The game whose save this is: its name in messages, its 4-letter ID, and its save's own files (for messages).
+constexpr const char* kSaveGame = "Wii Sports Resort";
+constexpr const char* kSaveId = "RZTE";
+constexpr uint64_t kSaveTitle = 0x00010000525a5445ull;
+constexpr const char* kSaveFiles = "Sports2.dat";
+constexpr const char* kSaveZip = "WiiSportsResort-save.zip";
 std::mutex g_save_lock;
 std::string g_save_export_to, g_save_import_from, g_save_message;
 
@@ -402,49 +411,152 @@ std::string export_save(fs::path zip) {
                                                                              std::to_string(code) + ").";
 }
 
-std::string import_save(const fs::path& zip) {
-    fs::path nand = nand_folder(), unpack = g_dir / "save-import";
+// Puts the files staged under `staged` (paths as in kSaveParts) into the save folder, keeping the save they replace
+// in save-backups beside the launcher. `from` names where they came from, for the message.
+std::string install_save(const fs::path& staged, const std::vector<std::string>& files, const std::string& from) {
+    fs::path nand = nand_folder();
     std::error_code ec;
-    fs::remove_all(unpack, ec);
-    fs::create_directories(unpack, ec);
-    // tar refuses absolute paths and ".." in an archive by default; only the save's own files are copied below.
-    int code = run_and_wait(quote(windows_tar()) + L" -x -f " + quote(zip) + L" -C " + quote(unpack), g_dir);
-    if (code != 0) {
-        fs::remove_all(unpack, ec);
-        return "That zip couldn't be read (exit code " + std::to_string(code) + ").";
-    }
-    std::vector<std::string> files;
-    if (fs::is_regular_file(unpack / fs::u8path(kSaveParts[0]))) files.push_back(kSaveParts[0]);
-    if (fs::is_directory(unpack / fs::u8path(kSaveParts[1])))
-        for (auto& e : fs::directory_iterator(unpack / fs::u8path(kSaveParts[1])))
-            if (e.is_regular_file()) files.push_back(std::string(kSaveParts[1]) + "/" + e.path().filename().u8string());
-    if (files.empty()) {
-        fs::remove_all(unpack, ec);
-        return "That zip has no Wii Sports Resort save in it (it needs " + std::string(kSaveParts[0]) + " or " +
-               kSaveParts[1] + ").";
-    }
-    // The save being replaced is kept, in save-backups beside the launcher.
     char stamp[32];
     std::time_t now = std::time(nullptr);
     std::strftime(stamp, sizeof stamp, "%Y-%m-%d_%H-%M-%S", std::localtime(&now));
     fs::path backup = g_dir / "save-backups" / stamp;
     for (const char* part : kSaveParts) {
-        fs::path from = nand / fs::u8path(part);
-        if (!fs::exists(from)) continue;
+        fs::path old = nand / fs::u8path(part);
+        if (!fs::exists(old)) continue;
         fs::create_directories((backup / fs::u8path(part)).parent_path(), ec);
-        fs::copy(from, backup / fs::u8path(part), fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+        fs::copy(old, backup / fs::u8path(part), fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
     }
     for (const std::string& f : files) {
         fs::create_directories((nand / fs::u8path(f)).parent_path(), ec);
-        fs::copy_file(unpack / fs::u8path(f), nand / fs::u8path(f), fs::copy_options::overwrite_existing, ec);
-        if (ec) {
-            fs::remove_all(unpack, ec);
-            return "Couldn't write " + f + ": " + ec.message();
-        }
+        fs::copy_file(staged / fs::u8path(f), nand / fs::u8path(f), fs::copy_options::overwrite_existing, ec);
+        if (ec) return "Couldn't write " + f + ": " + ec.message();
+    }
+    bool miis = std::find(files.begin(), files.end(), std::string(kSaveParts[0])) != files.end();
+    size_t records = files.size() - (miis ? 1 : 0);
+    std::string what = miis && records ? "your Miis and records" : miis ? "your Miis" : "your records";
+    return "Took " + what + " (" + std::to_string(files.size()) + " file" + (files.size() == 1 ? "" : "s") + ") from " + from +
+           ". Your old save is in " + backup.u8string() + ".";
+}
+
+// The save files found under a folder laid out like a Wii's (or Dolphin's) NAND.
+std::vector<std::string> save_files_in(const fs::path& root) {
+    std::vector<std::string> files;
+    std::error_code ec;
+    if (fs::is_regular_file(root / fs::u8path(kSaveParts[0]), ec)) files.push_back(kSaveParts[0]);
+    if (fs::is_directory(root / fs::u8path(kSaveParts[1]), ec))
+        for (auto& e : fs::directory_iterator(root / fs::u8path(kSaveParts[1]), ec))
+            if (e.is_regular_file()) files.push_back(std::string(kSaveParts[1]) + "/" + e.path().filename().u8string());
+    return files;
+}
+
+std::string S(const char* a) { return a; }
+
+std::string title_name(uint64_t title) {
+    char id[5] = {char(title >> 24), char(title >> 16), char(title >> 8), char(title), 0};
+    for (char& c : id)
+        if (c && !std::isprint((unsigned char)c)) c = '?';
+    return id;
+}
+
+// A data.bin from a Wii's SD card or Dolphin's "Export Wii Save".
+std::string import_data_bin(const fs::path& bin, const fs::path& unpack) {
+    uint64_t title = 0;
+    std::vector<uint8_t> banner;
+    std::vector<wii_save::File> files;
+    std::string err = wii_save::read_data_bin(bin, &title, &banner, &files);
+    if (!err.empty()) return err;
+    if (title != kSaveTitle) {
+        std::string id = title_name(title);
+        if ((title >> 32) == 0x00010000 && id.size() == 4 && id.compare(0, 3, kSaveId, 3) == 0)
+            return "That's a " + S(kSaveGame) + " save from another region (" + id + "). This recomp is the USA game (" +
+                   kSaveId + "), whose save it can't read the same way.";
+        return "That's a save for another game (" + id + "), not " + kSaveGame + ".";
+    }
+    std::error_code ec;
+    fs::path data = unpack / fs::u8path(kSaveParts[1]);
+    fs::create_directories(data, ec);
+    std::vector<std::string> names;
+    auto write = [&](const std::string& name, const std::vector<uint8_t>& bytes) {
+        fs::create_directories((data / fs::u8path(name)).parent_path(), ec);
+        std::ofstream o(data / fs::u8path(name), std::ios::binary);
+        o.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+        if (o) names.push_back(std::string(kSaveParts[1]) + "/" + name);
+        return bool(o);
+    };
+    if (!banner.empty() && !write("banner.bin", banner)) return "Couldn't unpack the save's banner.";
+    for (const wii_save::File& f : files) {
+        if (f.folder) continue;
+        if (f.name.empty() || f.name.find("..") != std::string::npos || f.name[0] == '/') continue; /* only inside the save's folder */
+        if (!write(f.name, f.data)) return "Couldn't unpack " + f.name + ".";
+    }
+    if (names.size() <= 1) return "That " + S(kSaveGame) + " save has no records in it.";
+    return install_save(unpack, names, bin.filename().u8string() + " (a Wii save)");
+}
+
+// A file of this game's save by its name (any case): the Miis' RFL_DB.dat, banner.bin, or the game's own files.
+bool loose_save_file(const std::string& filename) {
+    std::string lower = filename, own = kSaveFiles; /* the game's own file(s), ", "-separated */
+    for (char& c : lower) c = char(std::tolower((unsigned char)c));
+    for (char& c : own) c = char(std::tolower((unsigned char)c));
+    return lower == "rfl_db.dat" || lower == "banner.bin" || (", " + own + ",").find(", " + lower + ",") != std::string::npos;
+}
+
+// Loose files: RFL_DB.dat (the Miis, as Dolphin keeps them or from a Wii's NAND), or the game's own files.
+std::string import_loose(const fs::path& file, const fs::path& unpack) {
+    std::string name = file.filename().u8string(), lower = name;
+    for (char& c : lower) c = char(std::tolower((unsigned char)c));
+    std::string rel = lower == "rfl_db.dat" ? kSaveParts[0] : std::string(kSaveParts[1]) + "/" + name;
+    if (!loose_save_file(name))
+        return "That file isn't part of a " + S(kSaveGame) + " save (" + kSaveFiles + ", banner.bin or the Miis' RFL_DB.dat).";
+    std::error_code ec;
+    fs::create_directories((unpack / fs::u8path(rel)).parent_path(), ec);
+    fs::copy_file(file, unpack / fs::u8path(rel), fs::copy_options::overwrite_existing, ec);
+    if (ec) return "Couldn't read " + name + ": " + ec.message();
+    return install_save(unpack, {rel}, name);
+}
+
+std::string import_save(const fs::path& from) {
+    fs::path unpack = g_dir / "save-import";
+    std::error_code ec;
+    fs::remove_all(unpack, ec);
+    fs::create_directories(unpack, ec);
+    std::string ext = from.extension().u8string();
+    for (char& c : ext) c = char(std::tolower((unsigned char)c));
+    std::string result;
+    if (loose_save_file(from.filename().u8string()) || ext == ".dat") { /* by name first: Wii Party's is wiiparty.bin */
+        result = import_loose(from, unpack);
+    } else if (ext == ".bin") {
+        result = import_data_bin(from, unpack);
+    } else {
+        // tar refuses absolute paths and ".." in an archive by default; only the save's own files are copied after.
+        int code = run_and_wait(quote(windows_tar()) + L" -x -f " + quote(from) + L" -C " + quote(unpack), g_dir);
+        std::vector<std::string> files = code == 0 ? save_files_in(unpack) : std::vector<std::string>();
+        if (code != 0) result = "That zip couldn't be read (exit code " + std::to_string(code) + ").";
+        else if (files.empty())
+            result = "That zip has no " + S(kSaveGame) + " save in it (it needs " + kSaveParts[0] + " or " + kSaveParts[1] + ").";
+        else result = install_save(unpack, files, from.filename().u8string());
     }
     fs::remove_all(unpack, ec);
-    return "Took " + std::to_string(files.size()) + " save files from " + zip.filename().u8string() +
-           ". Your old save is in " + backup.u8string() + ".";
+    return result;
+}
+
+// Dolphin's save of this game and its Miis, straight from its own folders.
+std::string import_from_dolphin() {
+    fs::path exe_dir;
+    std::string tool = setting("dolphin_tool");
+    if (!tool.empty()) exe_dir = resolve(tool).parent_path();
+    std::vector<fs::path> folders = wii_save::dolphin_wii_folders(exe_dir);
+    for (const fs::path& wii : folders) {
+        std::vector<std::string> files = save_files_in(wii);
+        bool records = false;
+        for (const std::string& f : files) records |= f.rfind(kSaveParts[1], 0) == 0;
+        if (!records) continue; /* Dolphin with no save of this game here: maybe another copy has one */
+        return install_save(wii, files, "Dolphin (" + wii.u8string() + ")");
+    }
+    if (folders.empty())
+        return "Dolphin's Wii folder wasn't found on this PC. In Dolphin, use Tools > Export All Wii Saves (or right-click " +
+               S(kSaveGame) + " > Export Wii Save) and import the data.bin it makes here.";
+    return "Dolphin has no " + S(kSaveGame) + " (USA) save yet: play it in Dolphin first, or import a data.bin.";
 }
 
 // --test-save <save folder>: exports that save to a zip, imports it into an empty folder, and compares every save
@@ -500,9 +612,19 @@ void save_data_section(SDL_Window* window) {
     if (!ImGui::TreeNode("Save data")) return;
     ImGui::TextWrapped("Your Miis and the game's records, as one zip: to keep a copy, move to another PC, or share.");
     static const SDL_DialogFileFilter zip_filter[] = {{"Zip files", "zip"}};
-    if (ImGui::Button("Export save...")) SDL_ShowSaveFileDialog(on_save_export, nullptr, window, zip_filter, 1, "WiiSportsResort-save.zip");
+    static const std::string import_label = S(kSaveGame) + " saves (zip, Wii data.bin, " + kSaveFiles + ", RFL_DB.dat)";
+    static const SDL_DialogFileFilter import_filter[] = {{import_label.c_str(), "zip;bin;dat"}, {"All files", "*"}};
+    if (ImGui::Button("Export save...")) SDL_ShowSaveFileDialog(on_save_export, nullptr, window, zip_filter, 1, kSaveZip);
     ImGui::SameLine();
-    if (ImGui::Button("Import save...")) SDL_ShowOpenFileDialog(on_save_import, nullptr, window, zip_filter, 1, nullptr, false);
+    if (ImGui::Button("Import save...")) SDL_ShowOpenFileDialog(on_save_import, nullptr, window, import_filter, 2, nullptr, false);
+    ImGui::SameLine();
+    if (ImGui::Button("Import from Dolphin")) g_save_message = import_from_dolphin();
+    static const std::string import_hint =
+        "Import save takes this launcher's zip, a data.bin from a real Wii (Wii Options > Data Management > Save Data > "
+        "copy to the SD card; it's in private/wii/title/" + S(kSaveId) + " on the card) or from Dolphin's Export Wii Save, "
+        "or a loose " + kSaveFiles + " or RFL_DB.dat (the Miis). Import from Dolphin takes Dolphin's " + kSaveGame +
+        " save and Miis straight from its folders.";
+    hint(import_hint.c_str());
     ImGui::TextDisabled("Importing replaces your Miis and records; the old ones are kept in save-backups first.");
     if (!g_save_message.empty()) ImGui::TextWrapped("%s", g_save_message.c_str());
     ImGui::TreePop();
@@ -799,7 +921,9 @@ void online_tab() {
                         "straight to the host.");
     const bool relay = g_relay[0] != 0;
     if (ImGui::CollapsingHeader("Host a room", ImGuiTreeNodeFlags_DefaultOpen)) {
-        ImGui::SliderInt("Players", &g_players, 2, 4);
+        ImGui::SliderInt("Most players", &g_players, 2, 4);
+        hint("The room window shows who's in, with each player's delay. Press Start in it when everyone you want is "
+             "there: the room doesn't need to be full.");
         if (relay) {
             ImGui::Text("Room code: %s", g_relay_room);
             ImGui::SameLine();
@@ -843,7 +967,7 @@ int main(int argc, char** argv) {
     GetModuleFileNameW(nullptr, self, MAX_PATH);
     g_dir = fs::path(self).parent_path();
     if (argc > 1 && std::string(argv[1]) == "--test") {  // headless checks
-        int failures = mii::self_test() + room::self_test() + mii_render::self_test();
+        int failures = mii::self_test() + room::self_test() + mii_render::self_test() + wii_save::self_test();
         return failures ? 1 : 0;
     }
     if (argc > 2 && std::string(argv[1]) == "--test-build") { /* <disc image or folder> [measuring|fast|plain]: Set up without the window */
@@ -856,6 +980,13 @@ int main(int argc, char** argv) {
         return said.rfind("Not", 0) == 0 ? 1 : 0;
     }
     if (argc > 2 && std::string(argv[1]) == "--test-save") return save_self_test(fs::u8path(argv[2])) ? 1 : 0;
+    if (argc > 3 && std::string(argv[1]) == "--test-import") { /* <save folder> <zip|data.bin|.dat|dolphin>: Import into it */
+        g_settings["nand"] = argv[2];
+        std::string from = argv[3];
+        std::string said = from == "dolphin" ? import_from_dolphin() : import_save(fs::u8path(from));
+        std::printf("%s\n", said.c_str());
+        return said.rfind("Took ", 0) == 0 ? 0 : 1;
+    }
     if (argc > 2 && std::string(argv[1]) == "--test-new-save") { /* sets up a save folder as Play would */
         g_settings["nand"] = argv[2];
         fs::path nand = nand_folder();

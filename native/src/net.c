@@ -24,17 +24,19 @@
 #include "aurora_glue.h"
 
 #define NET_DELAY 6u     /* fields of room for the network, until the host has measured it */
-#define MIN_DELAY 4u
+#define MIN_DELAY 4u     /* 67 ms: a home network, with room for a PC's slow frame (20-45 ms ones are common) */
 #define MAX_DELAY 15u    /* 250 ms: more than this and the controls feel late */
 #define STATS_EVERY 120u /* fields between each PC's speed report: two seconds */
 #define RING 64u         /* fields of inputs kept */
 #define CHECK_EVERY 120u /* fields between memory checksums: two seconds */
+#define CHECK_PARTS 8u   /* each checksum covers an eighth of memory, the next eighth two seconds later */
 #define MAX_PLAYERS 4u
-#define PROTOCOL 4u    /* 3: a host says why it turns a player away; 4: measured delay, speed reports */
+#define PROTOCOL 5u    /* 3: a host says why it turns a player away; 4: measured delay, speed reports; 5: names, the room, early start */
 #define RELAY_PORT 51020u
 #define WAIT_NOTE_MS 2000u
 
-enum { MSG_HELLO = 1, MSG_WELCOME, MSG_INPUT, MSG_CHECK, MSG_FILE, MSG_START, MSG_CALIBRATIONS, MSG_REFUSED, MSG_PING, MSG_PONG, MSG_STATS };
+enum { MSG_HELLO = 1, MSG_WELCOME, MSG_INPUT, MSG_CHECK, MSG_FILE, MSG_START, MSG_CALIBRATIONS, MSG_REFUSED, MSG_PING, MSG_PONG, MSG_STATS,
+       MSG_ROOM };
 #define MAX_FILE (16u << 20)
 
 typedef struct {
@@ -45,7 +47,15 @@ typedef struct {
     u32 protocol;
     char build[32];
     RemoteCalibration cal; /* the player's real remote, if any */
+    char name[32];         /* the name in the player's launcher */
 } Hello;
+
+/* The room as the host sends it to each player while they gather: who's in, and their delay. */
+typedef struct {
+    u32 count, max, you;
+    NetRoomSeat seats[MAX_PLAYERS];
+    char title[96];
+} RoomMessage;
 
 extern FILE* report;
 
@@ -62,6 +72,9 @@ static u64 waited_ms, desyncs, fields_done;
 static u32 first_desync;
 static u32 delay = NET_DELAY;     /* the same on every PC: the host sends it with START */
 static double round_trip_ms[MAX_PLAYERS]; /* the host's measurement of each player, before the game */
+static char names[MAX_PLAYERS][32];
+static char my_name[32] = "Player";
+static int auto_start = -1; /* -1: a full room starts by itself only with no window; 0 never; 1 when full; N once N are in */
 /* Speed reports: each PC's time waiting for the others, over its last STATS_EVERY fields, and how long those
    fields took. The PC that waits least while the others wait is the one holding everyone back. */
 static u32 stat_wait[MAX_PLAYERS], stat_time[MAX_PLAYERS], stat_have[MAX_PLAYERS];
@@ -194,6 +207,17 @@ static void make_parents(char* path) {
     }
 }
 
+static u32 start_count, start_you; /* a player: how many play and which one this PC is, from START */
+
+/* A player: the room as the host last sent it, shown in this PC's window. */
+static void show_room(const RoomMessage* m) {
+    RoomMessage r = *m;
+    r.title[sizeof r.title - 1] = 0;
+    for (u32 i = 0; i < MAX_PLAYERS; i++) r.seats[i].name[sizeof r.seats[i].name - 1] = 0;
+    net_status_room(r.title, r.seats, r.count, r.max, r.you, 0, 0);
+    net_status("You're player %u. The host starts the game when everyone's in: wait here.", r.you + 1);
+}
+
 /* A player: takes the host's save into folder, until START. Paths can't climb out of it. */
 static int take_save(SOCKET s, const char* folder) {
     u32 files = 0, bytes = 0;
@@ -202,10 +226,20 @@ static int take_save(SOCKET s, const char* folder) {
     for (;;) {
         Header h;
         if (wait_readable(s, 0) <= 0 || !recv_all(s, &h, sizeof h)) return 0; /* the host may wait for others */
-        if (h.type == MSG_START) {
+        if (h.type == MSG_START && h.size == sizeof(u32)) {
             if (h.field >= 2 && h.field <= 30) delay = h.field;
+            if (!recv_all(s, &start_you, sizeof start_you)) return 0;
+            start_count = h.player;
+            if (start_count < 2 || start_count > MAX_PLAYERS || start_you == 0 || start_you >= start_count) return 0;
             break;
         }
+        if (h.type == MSG_ROOM && h.size == sizeof(RoomMessage)) {
+            RoomMessage m;
+            if (!recv_all(s, &m, sizeof m)) return 0;
+            if (m.count <= MAX_PLAYERS && m.max <= MAX_PLAYERS && m.you < MAX_PLAYERS) show_room(&m);
+            continue;
+        }
+        if (h.type == MSG_FILE && files == 0) net_status("The host started the game. Taking the host's save...");
         if (h.type == MSG_PING && h.size == sizeof(u32)) {
             u32 value;
             if (!recv_all(s, &value, sizeof value) || !send_message(s, MSG_PONG, h.field, 0, &value, sizeof value)) return 0;
@@ -352,9 +386,18 @@ static int send_text(SOCKET s, const char* text) { return send_all(s, text, (int
 static int admit(SOCKET s, u32 player, u32 count) {
     Header h;
     Hello hello;
+    memset(&hello, 0, sizeof hello);
     DWORD limit = 15000; /* a connection that doesn't say hello in time isn't a player */
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&limit, sizeof limit);
-    int ok = recv_all(s, &h, sizeof h) && h.type == MSG_HELLO && h.size == sizeof hello && recv_all(s, &hello, sizeof hello);
+    int ok = recv_all(s, &h, sizeof h) && h.type == MSG_HELLO;
+    if (ok && h.size != sizeof hello) { /* an older build's HELLO: read it, to say why it can't come in */
+        u8 skip[512];
+        ok = h.size <= sizeof skip && recv_all(s, skip, (int)h.size);
+        if (ok && h.size >= 4 + 32) memcpy(&hello, skip, 4 + 32);
+        hello.protocol = 0;
+    } else if (ok) {
+        ok = recv_all(s, &hello, sizeof hello);
+    }
     limit = 0;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&limit, sizeof limit);
     if (!ok) {
@@ -369,11 +412,21 @@ static int admit(SOCKET s, u32 player, u32 count) {
         fprintf(report, "Online: turned away a player with a different build (%.32s)\n", hello.build);
         return 0;
     }
+    if (player >= count) {
+        const char* why = "the room is full.";
+        send_message(s, MSG_REFUSED, 0, 0, why, (u32)strlen(why));
+        fprintf(report, "Online: turned away a player: the room is full\n");
+        return 0;
+    }
     u32 welcome[2] = {player, count};
     if (!send_message(s, MSG_WELCOME, 0, player, welcome, sizeof welcome)) return 0;
     peers[player] = s;
     cals[player] = hello.cal;
-    fprintf(report, "Online: player %u joined, %s\n", player + 1, hello.cal.present ? "with a Wii Remote" : "on the keyboard");
+    hello.name[sizeof hello.name - 1] = 0;
+    snprintf(names[player], sizeof names[player], "%s", hello.name[0] ? hello.name : "Player");
+    round_trip_ms[player] = -2;
+    fprintf(report, "Online: player %u (%s) joined, %s\n", player + 1, names[player],
+            hello.cal.present ? "with a Wii Remote" : "on the keyboard");
     fflush(report);
     return 1;
 }
@@ -386,30 +439,52 @@ static double now_ms(void) {
     return (double)t.QuadPart * 1000.0 / (double)rate.QuadPart;
 }
 
-/* Five pings to each player; the middle one counts. The input delay has to cover the slowest path an input
-   takes (host to player, or player to host to another player) with room for the network's ups and downs. */
-static void choose_delay(u32 count) {
-    net_status("Everyone's here. Measuring the connection...");
-    double half[MAX_PLAYERS] = {0};
-    for (u32 p = 1; p < count; p++) {
-        double rtt[5];
-        for (u32 i = 0; i < 5; i++) {
-            double started = now_ms();
-            u32 value = i;
-            Header h;
-            u32 back;
-            rtt[i] = 500.0; /* no answer counts as slow */
-            if (send_message(peers[p], MSG_PING, i, 0, &value, sizeof value) && wait_readable(peers[p], 3000) > 0 &&
-                recv_all(peers[p], &h, sizeof h) && h.type == MSG_PONG && h.size == sizeof back &&
-                recv_all(peers[p], &back, sizeof back))
-                rtt[i] = now_ms() - started;
+/* Waits up to ms for a PONG answering value from a player, setting aside anything else (a late answer to one of
+   the room's pings). Returns the round trip, or -1. */
+static double wait_pong(SOCKET s, u32 value, double started, u32 ms) {
+    for (;;) {
+        double left = ms - (now_ms() - started);
+        if (left <= 0 || wait_readable(s, (u32)left + 1u) <= 0) return -1;
+        Header h;
+        u8 payload[64];
+        if (!recv_all(s, &h, sizeof h) || h.size > sizeof payload || (h.size && !recv_all(s, payload, (int)h.size)))
+            return -1;
+        u32 back = 0;
+        if (h.type == MSG_PONG && h.size == sizeof back) {
+            memcpy(&back, payload, sizeof back);
+            if (back == value) return now_ms() - started;
         }
-        for (u32 a = 0; a < 5; a++) /* sort, for the middle one */
-            for (u32 b = a + 1; b < 5; b++)
+    }
+}
+
+/* Nine pings to each player. The input delay has to cover the slowest path an input takes (host to player, or
+   player to host to another player) with room for the network's ups and downs, which the spread of the pings
+   shows. A delay that only just covers the usual round trip makes every PC stop each time one packet, or one
+   PC's frame, is late. */
+#define PINGS 9u
+static void choose_delay(u32 count) {
+    net_status("Measuring everyone's connection...");
+    double half[MAX_PLAYERS] = {0}, spread = 0;
+    for (u32 p = 1; p < count; p++) {
+        double rtt[PINGS];
+        for (u32 i = 0; i < PINGS; i++) {
+            u32 value = 0x50000u + i;
+            double started = now_ms();
+            rtt[i] = 500.0; /* no answer counts as slow */
+            if (send_message(peers[p], MSG_PING, i, 0, &value, sizeof value)) {
+                double got = wait_pong(peers[p], value, started, 3000);
+                if (got >= 0) rtt[i] = got;
+            }
+        }
+        for (u32 a = 0; a < PINGS; a++) /* sort, for the middle one */
+            for (u32 b = a + 1; b < PINGS; b++)
                 if (rtt[b] < rtt[a]) { double t = rtt[a]; rtt[a] = rtt[b]; rtt[b] = t; }
-        round_trip_ms[p] = rtt[2];
-        half[p] = rtt[2] / 2.0;
-        fprintf(report, "Online: player %u's round trip: %.0f ms (fastest %.0f, slowest %.0f)\n", p + 1, rtt[2], rtt[0], rtt[4]);
+        round_trip_ms[p] = rtt[PINGS / 2];
+        half[p] = rtt[PINGS / 2] / 2.0;
+        double wobble = rtt[PINGS - 2] - rtt[PINGS / 2]; /* the second slowest: one stray ping isn't the network */
+        if (wobble > spread) spread = wobble;
+        fprintf(report, "Online: player %u's round trip: %.0f ms (fastest %.0f, slowest %.0f)\n", p + 1,
+                rtt[PINGS / 2], rtt[0], rtt[PINGS - 1]);
     }
     double first = 0, second = 0;
     for (u32 p = 1; p < count; p++) {
@@ -417,19 +492,25 @@ static void choose_delay(u32 count) {
         else if (half[p] > second) second = half[p];
     }
     double path = count > 2 ? first + second : first;
-    u32 fields = (u32)((path + 25.0) / 16.683) + 2; /* 25 ms for the network's ups and downs, and a field to work in */
+    if (spread > 60) spread = 60;
+    /* 25 ms and the measured wobble for the network's ups and downs and a PC's slow frame, and a field to work in */
+    u32 fields = (u32)((path + 25.0 + spread) / 16.683) + 2;
     delay = fields < MIN_DELAY ? MIN_DELAY : fields > MAX_DELAY ? MAX_DELAY : fields;
-    fprintf(report, "Online: input delay %u fields (%.0f ms) for a %.0f ms path\n", delay, delay * 16.683, path);
+    fprintf(report, "Online: input delay %u fields (%.0f ms) for a %.0f ms path, wobble %.0f ms\n", delay,
+            delay * 16.683, path, spread);
     fflush(report);
 }
 
-/* Once everyone's in: everyone's remotes, then this PC's save for all. */
+/* Once the room starts: everyone's remotes, then this PC's save for all, then START with how many play and which
+   player each one is. */
 static int host_send_save(u32 count, const char* save) {
     choose_delay(count);
-    net_status("Everyone's here. Sending your save to the other players...");
+    net_status("Sending your save to the other players...");
     for (u32 player = 1; player < count; player++) {
+        u32 you = player;
         if (!send_message(peers[player], MSG_CALIBRATIONS, 0, count, cals, count * (u32)sizeof(RemoteCalibration)) ||
-            !send_folder(peers[player], save, "") || !send_message(peers[player], MSG_START, delay, 0, NULL, 0))
+            !send_folder(peers[player], save, "") ||
+            !send_message(peers[player], MSG_START, delay, count, &you, sizeof you))
             return fail("Player %u's connection dropped while your save was being sent to them.", player + 1);
     }
     fprintf(report, "Online: sent the save, %u files, %u bytes, to each player\n", files_sent / (count - 1),
@@ -441,11 +522,158 @@ static int host_send_save(u32 count, const char* save) {
     return 0;
 }
 
-static const char* who_joined(u32 joined, u32 wanted) {
-    static char text[64];
-    snprintf(text, sizeof text, "%u of %u other player%s %s joined", joined, wanted, wanted == 1 ? "" : "s",
-             joined == 1 ? "has" : "have");
-    return text;
+/* ---- The room: the host waits here while players join, until Start (or, with no window, a full room) ---- */
+
+typedef struct {
+    SOCKET listener;               /* direct: players connect here */
+    SOCKET control;                /* through a relay: the relay says JOIN <ticket> here */
+    const struct addrinfo* relay;
+    char title[96], hint[400];
+} Door;
+
+/* Measurements of each player's round trip while they wait, the last five. */
+static double ping_samples[MAX_PLAYERS][5];
+static u32 ping_count[MAX_PLAYERS];
+
+/* A player who left before the start: the ones after move up a seat. */
+static void leave_room(u32 player, u32* count) {
+    fprintf(report, "Online: player %u (%s) left the room before the start\n", player + 1, names[player]);
+    closesocket(peers[player]);
+    for (u32 p = player; p + 1 < *count; p++) {
+        peers[p] = peers[p + 1];
+        cals[p] = cals[p + 1];
+        round_trip_ms[p] = round_trip_ms[p + 1];
+        memcpy(names[p], names[p + 1], sizeof names[p]);
+        memcpy(ping_samples[p], ping_samples[p + 1], sizeof ping_samples[p]);
+        ping_count[p] = ping_count[p + 1];
+    }
+    (*count)--;
+    peers[*count] = 0;
+    ping_count[*count] = 0;
+}
+
+/* Shows the room in this PC's window and sends it to each player. */
+static void publish_room(const Door* d, u32 count, u32 max) {
+    RoomMessage m;
+    memset(&m, 0, sizeof m);
+    m.count = count;
+    m.max = max;
+    snprintf(m.title, sizeof m.title, "%s", d->title);
+    for (u32 p = 0; p < count; p++) {
+        snprintf(m.seats[p].name, sizeof m.seats[p].name, "%s", names[p]);
+        m.seats[p].ping_ms = p == 0 ? -1 : round_trip_ms[p] < 0 ? -2 : (int)(round_trip_ms[p] + 0.5);
+        m.seats[p].remote = cals[p].present != 0;
+    }
+    net_status_room(d->title, m.seats, count, max, 0, 1, count >= 2);
+    for (u32 p = 1; p < count; p++) {
+        m.you = p;
+        send_message(peers[p], MSG_ROOM, 0, 0, &m, sizeof m);
+    }
+}
+
+/* A new connection. Through the relay: a JOIN line, then a data connection of its own. INVALID_SOCKET: nothing
+   (a relay PING, or a connection that didn't open); SOCKET_ERROR: the relay has gone. */
+static SOCKET door_accept(const Door* d) {
+    if (d->listener) {
+        SOCKET s = accept(d->listener, NULL, NULL);
+        if (s != INVALID_SOCKET) tune(s);
+        return s;
+    }
+    char line[160];
+    if (!read_line(d->control, line, sizeof line, 5000)) return SOCKET_ERROR;
+    unsigned ticket;
+    if (sscanf(line, "JOIN %u", &ticket) != 1) return INVALID_SOCKET;
+    SOCKET s = connect_to(d->relay, 10000);
+    char request[64];
+    snprintf(request, sizeof request, "WSRR1 DATA %u\n", ticket);
+    if (s == INVALID_SOCKET || !send_text(s, request) || !read_line(s, line, sizeof line, 10000) || strcmp(line, "OK")) {
+        if (s != INVALID_SOCKET) closesocket(s);
+        fprintf(report, "Online: a player's connection through the relay didn't open (%s)\n", line);
+        return INVALID_SOCKET;
+    }
+    return s;
+}
+
+/* The middle of a player's last five round trips. */
+static double ping_middle(u32 p) {
+    u32 n = ping_count[p] < 5u ? ping_count[p] : 5u;
+    double sorted[5];
+    memcpy(sorted, ping_samples[p], n * sizeof *sorted);
+    for (u32 a = 0; a < n; a++)
+        for (u32 b = a + 1; b < n; b++)
+            if (sorted[b] < sorted[a]) { double t = sorted[a]; sorted[a] = sorted[b]; sorted[b] = t; }
+    return sorted[n / 2];
+}
+
+/* Returns how many play (2 or more), or -1. */
+static int run_room(Door* d, u32 max) {
+    u32 count = 1, ping_seq = 0;
+    double ping_sent = 0;
+    snprintf(names[0], sizeof names[0], "%s", my_name);
+    /* Without a window (tests), or with --net-autostart 1, a full room starts by itself; --net-autostart N, once N are in. */
+    int changed = 1, by_hand = auto_start < 0 ? net_status_shown() : !auto_start;
+    u32 start_at = auto_start >= 2 ? (u32)auto_start : by_hand ? 0 : max;
+    for (;;) {
+        if (net_status_cancelled()) return cancelled() ? -1 : fail("Cancelled.");
+        if (count >= 2 && (net_status_start_pressed() || (start_at && count >= start_at))) break;
+        if (changed) {
+            publish_room(d, count, max);
+            if (count == 1) net_status("%s\n\nNobody has joined yet.", d->hint);
+            else net_status("%s\n\nPress Start now to play with the %u of you here%s.", d->hint, count,
+                            count < max ? ", or wait for more" : "");
+            changed = 0;
+        }
+        double now = now_ms();
+        if (now - ping_sent > 1000) { /* each player's delay, measured once a second */
+            ping_sent = now;
+            ping_seq++;
+            for (u32 p = 1; p < count; p++) send_message(peers[p], MSG_PING, 0, 0, &ping_seq, sizeof ping_seq);
+        }
+        fd_set ready;
+        FD_ZERO(&ready);
+        SOCKET door = d->listener ? d->listener : d->control;
+        FD_SET(door, &ready);
+        for (u32 p = 1; p < count; p++) FD_SET(peers[p], &ready);
+        struct timeval step = {0, 200000};
+        if (select(0, &ready, NULL, NULL, &step) <= 0) continue;
+        for (u32 p = count - 1; p >= 1; p--) { /* backwards, as a player leaving moves the later ones up */
+            if (!FD_ISSET(peers[p], &ready)) continue;
+            Header h;
+            u8 payload[64];
+            if (!recv_all(peers[p], &h, sizeof h) || h.size > sizeof payload ||
+                (h.size && !recv_all(peers[p], payload, (int)h.size))) {
+                leave_room(p, &count);
+                changed = 1;
+                continue;
+            }
+            u32 back = 0;
+            if (h.type == MSG_PONG && h.size == sizeof back) {
+                memcpy(&back, payload, sizeof back);
+                if (back != ping_seq) continue;
+                ping_samples[p][ping_count[p]++ % 5u] = now_ms() - ping_sent;
+                double shown = ping_middle(p);
+                if (round_trip_ms[p] < 0 || (int)(shown + .5) != (int)(round_trip_ms[p] + .5)) changed = 1;
+                round_trip_ms[p] = shown;
+            }
+        }
+        if (FD_ISSET(door, &ready)) {
+            SOCKET s = door_accept(d);
+            if (s == SOCKET_ERROR && !d->listener)
+                return cancelled() ? -1 : fail("The relay server closed the room's connection.");
+            if (s == INVALID_SOCKET || s == SOCKET_ERROR) continue;
+            if (admit(s, count, max)) {
+                ping_count[count] = 0;
+                count++;
+                changed = 1;
+            } else {
+                closesocket(s);
+            }
+        }
+    }
+    publish_room(d, count, max);
+    fprintf(report, "Online: the room starts with %u of %u players\n", count, max);
+    fflush(report);
+    return (int)count;
 }
 
 int net_start_host(u32 port, u32 count, const char* save, const RemoteCalibration* mine) {
@@ -460,26 +688,17 @@ int net_start_host(u32 port, u32 count, const char* save, const RemoteCalibratio
     if (bind(listener, (struct sockaddr*)&at, sizeof at) || listen(listener, 4))
         return fail("This PC couldn't take connections on TCP port %u (error %d). Another program, or another "
                     "copy of the game, may be using it: close it or pick another port.", port, WSAGetLastError());
-    fprintf(report, "Online: hosting on port %u, waiting for %u players\n", port, count - 1);
+    fprintf(report, "Online: hosting on port %u, room for %u more players\n", port, count - 1);
     fflush(report);
-    for (u32 player = 1; player < count;) {
-        net_status("Hosting on TCP port %u. %s.\n\nGive the others your room code from the launcher. Players outside "
-                   "your home network need the internet code, and TCP port %u forwarded on your router to this PC, "
-                   "with the game allowed through Windows Firewall. A relay server avoids all of that.\n\nCancel "
-                   "stops hosting.", port, who_joined(player - 1, count - 1), port);
-        int ready = wait_readable(listener, 0);
-        if (ready < 0) {
-            closesocket(listener);
-            return cancelled() ? -1 : fail("Cancelled.");
-        }
-        SOCKET s = accept(listener, NULL, NULL);
-        if (s == INVALID_SOCKET) continue;
-        tune(s);
-        if (admit(s, player, count)) player++;
-        else closesocket(s);
-    }
+    Door d;
+    memset(&d, 0, sizeof d);
+    d.listener = listener;
+    snprintf(d.title, sizeof d.title, "Hosting on port %u", port);
+    snprintf(d.hint, sizeof d.hint, "Give the others your room code from the launcher. Players outside your home "
+             "network need the internet code and TCP port %u forwarded to this PC (a relay server avoids that).", port);
+    int playing = run_room(&d, count);
     closesocket(listener);
-    return host_send_save(count, save);
+    return playing < 0 ? -1 : host_send_save((u32)playing, save);
 }
 
 int net_start_host_relay(const char* relay, const char* room, u32 count, const char* save, const RemoteCalibration* mine) {
@@ -503,34 +722,19 @@ int net_start_host_relay(const char* relay, const char* room, u32 count, const c
         freeaddrinfo(where);
         return cancelled() ? -1 : fail("The relay didn't open the room: %s", line[0] == 'E' ? line + 4 : "no answer.");
     }
-    fprintf(report, "Online: room %s open on the relay %s, waiting for %u players\n", room, shown, count - 1);
+    fprintf(report, "Online: room %s open on the relay %s, room for %u more players\n", room, shown, count - 1);
     fflush(report);
-    for (u32 player = 1; player < count;) {
-        net_status("Room %s is open on the relay %s. %s.\n\nGive the others the room code %s. They need the same "
-                   "relay server address in their launcher.\n\nCancel closes the room.", room, shown,
-                   who_joined(player - 1, count - 1), room);
-        int ready = wait_readable(control, 0);
-        if (ready < 0 || !read_line(control, line, sizeof line, 5000)) {
-            closesocket(control);
-            freeaddrinfo(where);
-            return cancelled() ? -1 : fail("The relay server closed the room's connection.");
-        }
-        unsigned ticket;
-        if (sscanf(line, "JOIN %u", &ticket) != 1) continue; /* PING */
-        SOCKET s = connect_to(where, 10000);
-        char request[64];
-        snprintf(request, sizeof request, "WSRR1 DATA %u\n", ticket);
-        if (s == INVALID_SOCKET || !send_text(s, request) || !read_line(s, line, sizeof line, 10000) || strcmp(line, "OK")) {
-            if (s != INVALID_SOCKET) closesocket(s);
-            fprintf(report, "Online: a player's connection through the relay didn't open (%s)\n", line);
-            continue;
-        }
-        if (admit(s, player, count)) player++;
-        else closesocket(s);
-    }
-    closesocket(control); /* the room closes; the players' connections stay */
+    Door d;
+    memset(&d, 0, sizeof d);
+    d.control = control;
+    d.relay = where;
+    snprintf(d.title, sizeof d.title, "Room %s", room);
+    snprintf(d.hint, sizeof d.hint, "Give the others the room code %s. They need the same relay server (%s) in "
+             "their launcher.", room, shown);
+    int playing = run_room(&d, count);
+    closesocket(control); /* the room closes on the relay; the players' connections stay */
     freeaddrinfo(where);
-    return host_send_save(count, save);
+    return playing < 0 ? -1 : host_send_save((u32)playing, save);
 }
 
 /* A player, once connected: HELLO, WELCOME, the host's save. */
@@ -540,6 +744,7 @@ static int join_on(SOCKET s, const char* shown, const char* save, const RemoteCa
     hello.protocol = PROTOCOL;
     snprintf(hello.build, sizeof hello.build, "%s", build_id);
     hello.cal = *mine;
+    snprintf(hello.name, sizeof hello.name, "%s", my_name);
     Header h;
     u32 welcome[2];
     net_status("Connected to %s. Waiting for the host's game to let you in...", shown);
@@ -564,8 +769,8 @@ static int join_on(SOCKET s, const char* shown, const char* save, const RemoteCa
         return cancelled() ? -1 : fail("The connection closed before the host's save arrived.");
     }
     peers[0] = s;
-    me = welcome[0];
-    players = welcome[1];
+    me = start_you; /* the seat at the start: someone who left before it moves the later players up */
+    players = start_count;
     active = 1;
     fprintf(report, "Online: joined %s as player %u of %u\n", shown, me + 1, players);
     fflush(report);
@@ -623,6 +828,12 @@ int net_start_join_relay(const char* relay, const char* room, const char* save, 
 }
 
 int net_active(void) { return active; }
+
+void net_set_name(const char* name) {
+    if (name && name[0]) snprintf(my_name, sizeof my_name, "%s", name);
+}
+
+void net_set_auto_start(int on) { auto_start = on; }
 
 void net_calibration(u32 player, RemoteCalibration* out) {
     if (player < MAX_PLAYERS) *out = cals[player];
@@ -729,7 +940,8 @@ static void compare_checks(u32 field) {
             desyncs++;
             if (!first_desync) first_desync = field;
             if (desyncs <= 10)
-                fprintf(report, "Online: DESYNC at field %u: player %u's game differs from this one's\n", field, p + 1);
+                fprintf(report, "Online: DESYNC at field %u: player %u's game differs from this one's (memory part %u of %u)\n",
+                        field, p + 1, (field / CHECK_EVERY) % CHECK_PARTS + 1, CHECK_PARTS);
         }
     }
 }
@@ -816,7 +1028,7 @@ void net_field(u32 field) {
         fake_remote_apply_input(p, gone[p] ? &still : &inputs[field % RING][p]);
     /* Checks are compared a few fields after they're made, once the others' have had time to arrive. */
     if (field % CHECK_EVERY == 0 && field) {
-        u64 value = host_memory_hash();
+        u64 value = host_memory_hash((field / CHECK_EVERY) % CHECK_PARTS, CHECK_PARTS);
         keep_check(field, me, value);
         send_to_others(MSG_CHECK, field, &value, sizeof value);
     }

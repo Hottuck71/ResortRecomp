@@ -55,7 +55,7 @@ $(OUT)/PairJoyCon.exe: tools/pair_joycon.c src/joycon.c src/joycon.h src/remote_
 IMGUI := $(AURORA_BUILD)/_deps/imgui-src
 SDL3_DIR := $(AURORA_BUILD)/_deps/sdl3_prebuilt-src
 LAUNCHER_SRCS := launcher/launcher.cpp launcher/mii_db.cpp launcher/mii_maker.cpp launcher/mii_render.cpp \
-	launcher/room_code.cpp launcher/remote_tab.cpp launcher/joycon_tab.cpp launcher/builder.cpp \
+	launcher/room_code.cpp launcher/remote_tab.cpp launcher/joycon_tab.cpp launcher/builder.cpp launcher/wii_save.cpp \
 	$(IMGUI)/imgui.cpp $(IMGUI)/imgui_draw.cpp $(IMGUI)/imgui_tables.cpp $(IMGUI)/imgui_widgets.cpp \
 	$(IMGUI)/backends/imgui_impl_sdl3.cpp $(IMGUI)/backends/imgui_impl_sdlrenderer3.cpp
 launcher: $(OUT)/Launcher.exe $(OUT)/PairRemote.exe $(OUT)/PairJoyCon.exe
@@ -101,7 +101,7 @@ chunks: $(CHUNK_OBJS)
 
 # aurora.rsp lists aurora's libraries, written by scripts/48_build_aurora.ps1.
 $(OUT)/WiiSportsResort-Native.exe: $(CHUNK_OBJS) $(HOST_OBJS) $(GLUE_OBJ) $(OUT)/obj/cpu_core.o
-	$(CXX) $(PGO_LINK) -o $@ $(OUT)/obj/*.o -L$(AURORA_LINK) -L$(AURORA_BUILD) -Wl,-u,WinMain -Wl,--stack,67108864 @$(OUT)/aurora.rsp -lhid -lsetupapi -lwinmm -lws2_32 -lm
+	$(CXX) $(PGO_LINK) -o $@ $(OUT)/obj/*.o -L$(AURORA_LINK) -L$(AURORA_BUILD) -Wl,-u,WinMain -Wl,--stack,67108864 @$(OUT)/aurora.rsp -lhid -lsetupapi -lwinmm -lws2_32 -lole32 -lwindowscodecs -lm
 
 $(GLUE_OBJ): src/aurora_glue.cpp src/aurora_glue.h | $(OUT)/obj
 	$(CXX) -std=c++20 -O2 -g -Wall -Isrc $(AURORA_FLAGS) -c $< -o $@

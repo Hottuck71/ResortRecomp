@@ -43,8 +43,10 @@ For playing with people on the same network, in the same house or at a LAN party
 4. Find that PC's address: press **Win+R**, type `cmd`, press Enter, type `ipconfig`, and look for
    **IPv4 Address**, for example `192.168.1.119`.
 5. Every player: in the launcher's **Online** tab, type that address in **Relay server**.
-6. The host picks the number of **Players** and presses **Host**, then reads out the 6-letter **Room code**. The
+6. The host picks the **Most players** and presses **Host**, then reads out the 6-letter **Room code**. The
    others type it under **Join a room** and press **Join**.
+7. A room window opens on every PC: each player's number, name (the launcher's **Your name**), controller and delay
+   to the host. When everyone you want is in, the host presses **Start now**; the room doesn't need to be full.
 
 > **No relay at all?** On the same network you can also leave **Relay server** empty. The host's launcher then
 > shows a **Room code on your network**; the others type that code under **Join a room**. The relay is still
@@ -189,8 +191,9 @@ In the launcher's **Online** tab, in **Relay server**:
 
 If the relay uses a port other than 51020, add it after a colon: `73.45.120.18:51030`.
 
-Then the host sets **Players** and presses **Host**, and reads out the 6-letter **Room code**; everyone else types it
-under **Join a room** and presses **Join**. Each player plays with their own Wii Remote on their own PC.
+Then the host sets **Most players** and presses **Host**, and reads out the 6-letter **Room code**; everyone else types
+it under **Join a room** and presses **Join**. The room window shows who's in and each player's delay; the host
+presses **Start now** when everyone's there. Each player plays with their own Wii Remote on their own PC.
 
 Your public address can change now and then. If friends suddenly can't connect, check it again.
 

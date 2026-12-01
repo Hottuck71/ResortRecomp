@@ -23,6 +23,12 @@ u32 net_players(void);
 void net_field(u32 field);
 void net_write_report(void);
 
-u64 host_memory_hash(void); /* main.c */
+/* The name shown to the others in the room (--net-name), and whether a host starts as soon as the room is full
+   (--net-autostart 1; without it, only when there's no window to press Start in), or once N are in (N 2 to 4).
+   Before net_start_*. */
+void net_set_name(const char* name);
+void net_set_auto_start(int on);
+
+u64 host_memory_hash(u32 part, u32 parts); /* main.c: a checksum of one of `parts` equal pieces of guest memory */
 
 #endif

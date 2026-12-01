@@ -45,7 +45,7 @@ all: $(EXE)
 $(EXE): $(ALL_OBJS)
 	$(file >$(OBJ)/objects.rsp,$(ALL_OBJS))
 	$(CXX) $(PGO_LINK) -o $@ @$(OBJ)/objects.rsp $(TK)/lib/aurora_glue.o -L$(TK)/lib -Wl,-u,WinMain \
-		-Wl,--stack,67108864 @$(TK)/lib/link.rsp -lhid -lsetupapi -lwinmm -lws2_32 -lm
+		-Wl,--stack,67108864 @$(TK)/lib/link.rsp -lhid -lsetupapi -lwinmm -lws2_32 -lole32 -lwindowscodecs -lm
 
 $(OBJ)/%.o: $(WORK)/chunks/%.c $(SRC)/fastmem.h | $(OBJ)
 	$(CC) $(COMMON) -include $(SRC)/fastmem.h -c $< -o $@

@@ -28,3 +28,4 @@
 80004000 memcpy
 8000A9F0 memmove
 80004350 memset
+800364F0 GXCopyTexWatch

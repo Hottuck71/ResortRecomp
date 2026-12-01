@@ -14,6 +14,7 @@
 #include "gx_thread.h"
 #include "crash.h"
 #include "net.h"
+#include "mods.h"
 #include "net_status.h"
 #include "remote_driver.h"
 #include "joycon.h"
@@ -325,6 +326,7 @@ static void vi_tick(void) {
     vi_fields++;
     gx_thread_field(vi_fields); /* keeps the CPU at most about a field ahead of the graphics thread */
     fake_remote_field();
+    mods_field(); /* cheat codes, once a field, before the game's frame */
     net_field((u32)vi_fields); /* online: every player's input for this field, before the game reads any */
     if (fifo_log) fifo_note(FIFO_MARK_FIELD, 0, vi_fields);
     for (u32 i = 0; i < 2; i++) {
@@ -839,6 +841,10 @@ int native_replaced(CPUState* ctx, u32 pc) {
     case 0x801452A0u: /* BasicSound::StartPrepared: the sound just requested got going */
         audio_sound_started();
         return 0;
+    case 0x800364F0u: /* GXCopyTex(dest, clear) (only watched): the copy's stamp goes into memory now, in order with
+                         the game's own writes (gx_adapter.c) */
+        gx_adapter_copy_called(ctx->gpr[3]);
+        return 0;
     case 0x80064020u: /* AI callback: the DSP that AX waits for is always ready here */
         store_be(plain_memory(AX_DSP_READY & 0x3FFFFFFFu, 4), 1, 4);
         return 0;
@@ -975,14 +981,22 @@ static int load_game(const char* game) {
 u32 host_field(void) { return (u32)vi_fields; }
 
 /* Online play's desync check: a checksum of main memory (MEM1), the same on every PC while their games agree. */
-u64 host_memory_hash(void) {
-    /* The graphics thread writes into guest memory too (the stamps EFB copies leave), on its own schedule, so it
-       finishes what it was given first: then every PC hashes the same work. */
+u64 host_memory_hash(u32 part, u32 parts) {
+    /* The graphics thread can still write into guest memory (the stamp of an EFB copy not made through GXCopyTex),
+       on its own schedule, so it finishes what it was given first: then every PC hashes the same work. */
     if (gx_thread_on) gx_thread_drain();
-    const u64* words = (const u64*)cpu.ram;
-    u64 h = 0x9E3779B97F4A7C15ull;
-    for (u32 i = 0; i < cpu.ram_size / 8u; i++) h = (h ^ words[i]) * 0x100000001B3ull;
-    return h;
+    /* One piece of memory at a time, four words side by side: the whole 88 MB in one go took long enough to make
+       a frame late on every PC, every two seconds. */
+    u32 words = cpu.ram_size / 8u, per = (words / parts) & ~3u, from = part * per, to = part + 1 == parts ? words & ~3u : from + per;
+    const u64* w = (const u64*)cpu.ram;
+    u64 h0 = 0x9E3779B97F4A7C15ull, h1 = h0 ^ 1, h2 = h0 ^ 2, h3 = h0 ^ 3;
+    for (u32 i = from; i < to; i += 4) {
+        h0 = (h0 ^ w[i]) * 0x100000001B3ull;
+        h1 = (h1 ^ w[i + 1]) * 0x100000001B3ull;
+        h2 = (h2 ^ w[i + 2]) * 0x100000001B3ull;
+        h3 = (h3 ^ w[i + 3]) * 0x100000001B3ull;
+    }
+    return h0 ^ (h1 * 3) ^ (h2 * 5) ^ (h3 * 7) ^ part;
 }
 
 static void write_report(void) {
@@ -1000,6 +1014,7 @@ static void write_report(void) {
     gx_adapter_write_report();
     fake_remote_write_report();
     net_write_report();
+    mods_write_report();
     if (remote_driver_ready()) remote_driver_write_report(report);
     audio_write_report();
     gx_stream_write_report();
@@ -1136,6 +1151,8 @@ int main(int argc, char** argv) {
     u32 net_host_port = 0, net_player_count = 2, sim_real_remote = 0, sim_unplug_ms = 0;
     const char* net_join = NULL;
     const char* net_relay = NULL; /* --net-relay name[:port]: rooms through a relay server */
+    int check_mods = 0;
+    const char* mods_folder = NULL; /* --mods <folder>: the mods (texture packs, disc mods, codes); "mods" beside the game */
     const char* net_host_room = NULL, *net_join_room = NULL;
     /* Read by SDL when the window starts it: Joy-Cons are joycon.c's to drive, not SDL's gamepad code's (both
        talking to one would fight over its report mode and rumble). */
@@ -1146,6 +1163,9 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--nand")) nand = argv[i + 1];
         else if (!strcmp(argv[i], "--fifo")) fifo_path = argv[i + 1];
         else if (!strcmp(argv[i], "--input")) input_path = argv[i + 1];
+        else if (!strcmp(argv[i], "--mods")) mods_folder = argv[i + 1];
+        else if (!strcmp(argv[i], "--check-mods")) check_mods = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--dump-textures")) mods_dump_textures(argv[i + 1]);
         else if (!strcmp(argv[i], "--window")) window = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--capture")) capture_path = argv[i + 1];
         else if (!strcmp(argv[i], "--wav")) wav_path = argv[i + 1];
@@ -1163,6 +1183,8 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--net-players")) net_player_count = (u32)atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--net-join")) net_join = argv[i + 1];
         else if (!strcmp(argv[i], "--net-relay")) net_relay = argv[i + 1];
+        else if (!strcmp(argv[i], "--net-name")) net_set_name(argv[i + 1]);
+        else if (!strcmp(argv[i], "--net-autostart")) net_set_auto_start(atoi(argv[i + 1]));
         else if (!strcmp(argv[i], "--rumble")) real_remote_set_rumble(atoi(argv[i + 1]));
         else if (!strcmp(argv[i], "--net-host-room")) net_host_room = argv[i + 1];
         else if (!strcmp(argv[i], "--net-join-room")) net_join_room = argv[i + 1];
@@ -1216,7 +1238,25 @@ int main(int argc, char** argv) {
     cpu.external_read = external_read;
     cpu.external_write = external_write;
     cpu.instruction_fallback = fallback;
+    { /* mods first: disc mods change the FST that disc_open reads */
+        int online = net_host_port || net_join || (net_relay && (net_host_room || net_join_room));
+        char dol[1100];
+        snprintf(dol, sizeof dol, "%s/sys/main.dol", game);
+        size_t dol_size;
+        u8* head = read_file(dol, &dol_size);
+        for (int i = 0; head && dol_size >= 0x100 && i < 7; i++) /* the program's own sections, before mods are read */
+            mods_note_code((u32)load_be(head + 0x48 + i * 4, 4), (u32)load_be(head + 0x90 + i * 4, 4));
+        free(head);
+        mods_include_disabled(check_mods == 2);
+        mods_load(mods_folder, "RZTE01", online); /* NULL: "mods" beside the game */
+        if (check_mods) { /* --check-mods 1: only what the mods hold and what needs Dolphin, for Recomp Hub */
+            fprintf(report, "Mods checked\n");
+            fclose(report);
+            return 0;
+        }
+    }
     if (!disc_open(game) || !load_game(game)) return 1;
+    mods_patch_memory();
     if (net_relay && !net_host_room && !net_join_room) net_relay = NULL;
     if (net_host_port || net_join || net_relay) { /* online: everyone is here before the game starts */
         static char online_save[600];

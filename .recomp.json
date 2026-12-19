@@ -1,0 +1,26 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Wii Sports Resort",
+  "wikidata": "Q1135241",
+  "system": "Wii",
+  "type": "recomp",
+  "original": {
+    "region": "USA",
+    "revision": "Rev 0",
+    "serial": "RZTE01"
+  },
+  "project": "ResortRecomp",
+  "status": "released",
+  "targets": [
+    "Windows"
+  ],
+  "toolchain": "DolRecomp",
+  "approach": "Static recompilation built on the player's own PC from their own disc, with the aurora graphics layer",
+  "maintainers": [
+    {
+      "name": "Hottuck71",
+      "link": "https://github.com/Hottuck71"
+    }
+  ],
+  "notes": "Includes a setup launcher, Wii Remote, Joy-Con and gamepad support, online play with friends, save import from a Wii or Dolphin, and texture and file mods."
+}

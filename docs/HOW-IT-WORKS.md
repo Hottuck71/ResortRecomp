@@ -27,6 +27,8 @@ stands in for the hardware and the system software around it:
   the rounding and denormal behaviour the game sets.
 - **Graphics**: the game writes GX commands to the graphics FIFO as on the console; the runtime decodes them
   and draws them through aurora and Dawn (Direct3D 12, Direct3D 11, or Vulkan), on its own thread.
+- **`bind_groups.c`** makes Dawn's bind groups one at a time and holds one of each sampler set, because Dawn's
+  Direct3D 12 sampler cache can crash when one thread frees an entry while another looks through it.
 - **Sound**: the game's AX library fills voice blocks for the DSP; the runtime mixes them as the DSP would, ADPCM
   and PCM, with the accelerator's looping rules.
 - **Disc and saves**: disc reads come from the extracted folder; the Wii's NAND file system is a folder on the PC.

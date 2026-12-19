@@ -120,7 +120,7 @@ B. WINDOWS 10 OR 11 PC
 3. Find this PC's address on your home network
    Press Win+R, type cmd, press Enter, then type:
      ipconfig
-   Look for "IPv4 Address", for example 192.168.1.119.
+   Look for "IPv4 Address", for example 192.168.1.20.
 
 4. Forward the port on your router (see "ROUTER" below) to that address.
 

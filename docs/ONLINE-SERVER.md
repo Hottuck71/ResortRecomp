@@ -41,7 +41,7 @@ For playing with people on the same network, in the same house or at a LAN party
    yourself.)
 3. When Windows Firewall asks, tick **Private networks** and click **Allow access**.
 4. Find that PC's address: press **Win+R**, type `cmd`, press Enter, type `ipconfig`, and look for
-   **IPv4 Address**, for example `192.168.1.119`.
+   **IPv4 Address**, for example `192.168.1.20`.
 5. Every player: in the launcher's **Online** tab, type that address in **Relay server**.
 6. The host picks the **Most players** and presses **Host**, then reads out the 6-letter **Room code**. The
    others type it under **Join a room** and press **Join**.

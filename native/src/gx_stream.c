@@ -477,6 +477,8 @@ void gx_stream_write_report(void) {
         memcpy(&f, &state.xf[0x1020 + i], 4);
         fprintf(report, " %g", f);
     }
+    unsigned bind_group_sets(void); /* bind_groups.c */
+    fprintf(report, "\nbind groups: %u sets of samplers held", bind_group_sets());
     fprintf(report, "\ngx bp genmode %06X scis %06X %06X box %06X zmode %06X blend %06X dstalpha %06X pe %06X alpha %06X\n",
             state.bp[0], state.bp[0x20], state.bp[0x21], state.bp[0x59], state.bp[0x40], state.bp[0x41],
             state.bp[0x42], state.bp[0x43], state.bp[0xF3]);
